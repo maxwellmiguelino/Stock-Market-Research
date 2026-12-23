@@ -1,0 +1,73 @@
+//@version=6
+// Variance Risk Premium strategy
+// Inspired by Carr & Wu (2009), "Variance Risk Premiums", Review of Financial Studies 22(3).
+//
+// Paper:  premium = realized variance - 30-day variance swap rate (negative on average for the S&P 500).
+// Here:   swap rate  = VIX^2 (approximation)
+//         realized   = annualized sum of squared daily SPX returns over 21 trading days
+//         short variance position = long SVXY (a proxy: -0.5x short-term VIX futures, not a variance swap)
+//
+// Apply to a DAILY chart of CBOE:SVXY.
+
+strategy("Variance Risk Premium (Carr & Wu proxy)",
+     shorttitle = "VRP",
+     overlay = false,
+     initial_capital = 100000,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.02,
+     slippage = 2,
+     pyramiding = 0)
+
+// ── Inputs ───────────────────────────────────────────────────────────────────
+mode = input.string("Only when implied > realized", "Rule",
+     options = ["Always short variance", "Only when implied > realized"],
+     tooltip = "'Always short' is closest to the paper. The conditional rule is an extension that the paper does not test.")
+alloc     = input.float(20.0, "Capital in SVXY (%)", minval = 1, maxval = 100,
+     tooltip = "Short volatility can lose most of its value in days. Keep this small.")
+threshold = input.float(0.0, "Minimum premium (VIX^2 - realized, variance points)")
+useTerm   = input.bool(false, "Also require VIX < VIX3M (extra risk filter, not in the paper)")
+startDate = input.time(timestamp("2018-03-01T00:00:00"), "Start date",
+     tooltip = "SVXY changed from -1x to -0.5x at the end of February 2018. Earlier results are not comparable.")
+
+// ── Data ─────────────────────────────────────────────────────────────────────
+LEN = 21    // trading days, about 30 calendar days
+
+realizedVar() =>
+    ret = math.log(close / close[1])
+    math.sum(ret * ret, LEN) * 252 / LEN * 10000    // same units as VIX^2
+
+vix   = request.security("CBOE:VIX",   "D", close)
+vix3m = request.security("CBOE:VIX3M", "D", close)
+rv    = request.security("SP:SPX",     "D", realizedVar())
+
+if not timeframe.isdaily
+    runtime.error("Use a daily chart.")
+
+// ── Signal (uses only data known at today's close) ───────────────────────────
+premiumNow = vix * vix - rv                       // implied minus trailing realized
+premiumOk  = mode == "Always short variance" or premiumNow > threshold
+termOk     = not useTerm or vix < vix3m
+inWindow   = time >= startDate
+wantLong   = inWindow and premiumOk and termOk and not na(premiumNow)
+
+// ── Orders (fill at the next day's open) ─────────────────────────────────────
+if wantLong and strategy.position_size == 0
+    qty = math.floor(strategy.equity * alloc / 100 / close)
+    if qty > 0
+        strategy.entry("Short var", strategy.long, qty = qty)
+
+if not wantLong and strategy.position_size > 0
+    strategy.close("Short var", comment = "Signal off")
+
+// ── The paper's measure: realized minus the swap rate set 21 days earlier ────
+exPost = rv - vix[LEN] * vix[LEN]
+var float total = 0.0
+var int   count = 0
+if inWindow and not na(exPost) and barstate.isconfirmed
+    total += exPost
+    count += 1
+avgPremium = count > 0 ? total / count : float(na)
+
+plot(exPost, "Realized - implied (paper's sign)", color = exPost < 0 ? color.teal : color.red, style = plot.style_columns)
+plot(avgPremium, "Average since start", color = color.orange, linewidth = 2)
+hline(0, "Zero")

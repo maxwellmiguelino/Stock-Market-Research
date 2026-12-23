@@ -1,0 +1,164 @@
+//@version=6
+// Short-term reversal, conditioned on VIX
+// Based on Nagel (2011), "Evaporating Liquidity", NBER Working Paper 17653.
+//
+// Weights: minus each stock's market-adjusted return, $1 long / $1 short, averaged over
+// the signals from each of the last 5 days. Held close to close, rebalanced daily.
+// VIX is read so that it is 5 days old relative to the day being traded.
+//
+// Lower pane + table = the whole list. Strategy orders = the CHART symbol only.
+// Not replicated: CRSP universe, quote midpoints, hedging of market beta.
+// Apply to a DAILY chart.
+
+strategy("Evaporating Liquidity (Nagel)",
+     shorttitle = "VIX reversal",
+     overlay = false,
+     initial_capital = 100000,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.02,
+     slippage = 1,
+     process_orders_on_close = true,
+     dynamic_requests = true)
+
+// ── Inputs ───────────────────────────────────────────────────────────────────
+preset = input.string("Large stocks", "List", options = ["Large stocks", "Sector and industry ETFs", "Custom"])
+custom = input.text_area("", "Custom list (comma separated, max 38)")
+vixMin = input.float(20, "Trade only when VIX is at least (0 = always)", minval = 0)
+costBp = input.float(2.0, "Cost per side for the list test (basis points)", minval = 0, step = 0.5)
+startAt = input.time(timestamp("2011-01-01T00:00:00"), "Test start date (paper's data ends 2010)")
+alloc  = input.float(50, "Capital for the chart symbol (%)", minval = 1, maxval = 100)
+
+STOCKS = "NASDAQ:AAPL,NASDAQ:MSFT,NASDAQ:INTC,NASDAQ:CSCO,NASDAQ:AMZN,NASDAQ:COST,NYSE:IBM,NYSE:GE,NYSE:XOM,NYSE:CVX,NYSE:JPM,NYSE:BAC,NYSE:C,NYSE:WFC,NYSE:JNJ,NYSE:PFE,NYSE:MRK,NYSE:KO,NASDAQ:PEP,NYSE:PG,NYSE:MCD,NYSE:DIS,NYSE:HD,NASDAQ:WMT,NYSE:BA,NYSE:CAT,NYSE:MMM,NYSE:T,NYSE:VZ,NYSE:F"
+ETFS = "AMEX:XLB,AMEX:XLE,AMEX:XLF,AMEX:XLI,AMEX:XLK,AMEX:XLP,AMEX:XLU,AMEX:XLV,AMEX:XLY,AMEX:XLC,AMEX:XLRE,AMEX:XBI,AMEX:XHB,AMEX:XRT,AMEX:XME,AMEX:XOP,AMEX:KRE,AMEX:XAR,AMEX:XTN,AMEX:KIE,AMEX:XSD,AMEX:XPH,AMEX:XES"
+
+if not timeframe.isdaily
+    runtime.error("Use a daily chart.")
+
+var array<string> syms = array.new<string>()
+if barstate.isfirst
+    src = preset == "Large stocks" ? STOCKS : preset == "Custom" ? custom : ETFS
+    for s in str.split(src, ",")
+        t = str.trim(s)
+        if t != ""
+            array.push(syms, t)
+    if array.size(syms) < 8 or array.size(syms) > 38
+        runtime.error("List between 8 and 38 symbols.")
+
+// ── Data: keep the last 6 closes of every symbol ─────────────────────────────
+n = array.size(syms)
+var array<float> hist = array.new<float>()     // 6 rows of n closes, newest row last
+for i = 0 to n - 1
+    c = request.security(array.get(syms, i), "D", close, ignore_invalid_symbol = true)
+    array.push(hist, c)
+while array.size(hist) > 6 * n
+    array.shift(hist)
+
+vix = request.security("CBOE:VIX", "D", close)
+
+// ── Today's target weights ───────────────────────────────────────────────────
+target = array.new<float>(n, 0.0)
+float ownSum = 0.0      // chart symbol's signal
+int   lags   = 0
+
+if array.size(hist) == 6 * n
+    for lag = 0 to 4
+        rets = array.new<float>(n, na)
+        float total = 0.0
+        int count = 0
+        for i = 0 to n - 1
+            r = array.get(hist, (5 - lag) * n + i) / array.get(hist, (4 - lag) * n + i) - 1
+            array.set(rets, i, r)
+            if not na(r)
+                total += r
+                count += 1
+        if count >= 8
+            mkt = total / count                 // equal-weighted list return
+            float absSum = 0.0
+            for r in rets
+                if not na(r)
+                    absSum += math.abs(r - mkt)
+            if absSum > 0
+                for i = 0 to n - 1
+                    r = array.get(rets, i)
+                    if not na(r)
+                        array.set(target, i, array.get(target, i) - (r - mkt) / (0.5 * absSum))
+                own = close[lag] / close[lag + 1] - 1
+                ownSum += na(own) ? 0.0 : -(own - mkt)
+                lags += 1
+    if lags > 0
+        for i = 0 to n - 1
+            array.set(target, i, array.get(target, i) / lags)
+
+highVix = vix[4] >= vixMin
+active  = highVix and lags == 5
+
+// ── List results ─────────────────────────────────────────────────────────────
+var array<float> heldAll  = array.new<float>()   // unfiltered weights from yesterday
+var array<float> heldFilt = array.new<float>()   // weights after the VIX filter
+var bool prevHigh = false
+var float gross = 0.0
+var float net   = 0.0
+var float turn  = 0.0
+var int   days  = 0
+var float sumHi = 0.0
+var float sumLo = 0.0
+var int   nHi   = 0
+var int   nLo   = 0
+
+if barstate.isconfirmed and time >= startAt and lags == 5
+    float gAll = 0.0
+    float gF   = 0.0
+    float tr   = 0.0
+    bool  have = array.size(heldAll) == n
+    filt = active ? array.copy(target) : array.new<float>(n, 0.0)
+    for i = 0 to n - 1
+        r = array.get(hist, 5 * n + i) / array.get(hist, 4 * n + i) - 1
+        if have and not na(r)
+            gAll += array.get(heldAll, i) * r
+            gF   += array.get(heldFilt, i) * r
+        tr += math.abs(array.get(filt, i) - (have ? array.get(heldFilt, i) : 0.0))
+    if have
+        if prevHigh
+            sumHi += gAll * 10000
+            nHi   += 1
+        else
+            sumLo += gAll * 10000
+            nLo   += 1
+        gross += gF
+        net   += gF - tr * costBp / 10000
+        turn  += tr
+        days  += 1
+    heldAll  := array.copy(target)
+    heldFilt := filt
+    prevHigh := highVix
+
+// ── Orders for the chart symbol ──────────────────────────────────────────────
+stance = not active or time < startAt ? 0 : ownSum > 0 ? 1 : ownSum < 0 ? -1 : 0
+qty = math.floor(strategy.equity * alloc / 100 / close)
+
+if stance == 1 and strategy.position_size <= 0
+    strategy.entry("Long", strategy.long, qty = qty)
+else if stance == -1 and strategy.position_size >= 0
+    strategy.entry("Short", strategy.short, qty = qty)
+else if stance == 0 and strategy.position_size != 0
+    strategy.close_all(comment = "Filter off")
+
+// ── Display ──────────────────────────────────────────────────────────────────
+plot(days > 0 ? gross * 100 : na, "List, before costs (%, summed)", color = color.teal, linewidth = 2)
+plot(days > 0 ? net * 100 : na,   "List, after costs (%, summed)",  color = color.orange, linewidth = 2)
+hline(0, "Zero")
+
+var table t = table.new(position.top_left, 2, 6, border_width = 1, bgcolor = color.new(color.gray, 80))
+if barstate.islast
+    table.cell(t, 0, 0, "Gross bp/day, high VIX (all days)")
+    table.cell(t, 1, 0, nHi > 0 ? str.tostring(sumHi / nHi, "#.##") + "  (" + str.tostring(nHi) + " days)" : "-")
+    table.cell(t, 0, 1, "Gross bp/day, low VIX (all days)")
+    table.cell(t, 1, 1, nLo > 0 ? str.tostring(sumLo / nLo, "#.##") + "  (" + str.tostring(nLo) + " days)" : "-")
+    table.cell(t, 0, 2, "Filtered, after costs, bp/day")
+    table.cell(t, 1, 2, days > 0 ? str.tostring(net / days * 10000, "#.##") : "-")
+    table.cell(t, 0, 3, "Break-even cost per side (bp)")
+    table.cell(t, 1, 3, turn > 0 ? str.tostring(gross / turn * 10000, "#.##") : "-")
+    table.cell(t, 0, 4, "VIX filter today")
+    table.cell(t, 1, 4, active ? "On" : "Off")
+    table.cell(t, 0, 5, "Chart symbol signal")
+    table.cell(t, 1, 5, stance == 1 ? "Long" : stance == -1 ? "Short" : "None")
